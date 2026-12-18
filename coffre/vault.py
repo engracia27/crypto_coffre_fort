@@ -11,6 +11,9 @@ Droits par fichier :
 
 Chaque version est signée par son signataire (author). auteur_origine garde la trace
 de celui qui a écrit le contenu à l'origine, même après une réencryption.
+
+Toutes les versions sont conservées : elles servent à la vérification de la chaîne
+et à la réencryption lors d'une révocation. Aucune version n'est supprimée.
 """
 
 import base64
@@ -27,7 +30,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from . import keystore, roles
 
 FORMAT = "coffre-file-v3"
-MAX_VERSIONS = 5
 NONCE_BYTES = 12
 FILE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
 VERSION_RE = re.compile(r"v(\d+)\.json")
@@ -198,11 +200,6 @@ def _dechiffrer(entry, member_id, member_enc_key, name):
         raise IntegrityError("déchiffrement impossible : données altérées") from exc
 
 
-def _prune(shared_dir, name, max_versions):
-    for n in _versions(shared_dir, name)[:-max_versions]:
-        _version_path(shared_dir, name, n).unlink()
-
-
 # ---------- construction d'une version ----------
 
 def _construire(shared_dir, name, n, data, *, proprietaire, auteur_origine,
@@ -263,13 +260,14 @@ def _reecrire(shared_dir, name, signataire_id, signataire_enc, signataire_sig, l
 # ---------- opérations publiques ----------
 
 def add_file(shared_dir, author_id, author_sig_key, name, data,
-             lecteurs=(), editeurs=None, max_versions=MAX_VERSIONS):
-    """Publie une version. Ne retire jamais de droit : seul un admin peut le faire."""
+             lecteurs=(), editeurs=None):
+    """Publie une version. Ne retire jamais de droit : seul un admin peut le faire.
+
+    Toutes les versions précédentes sont conservées.
+    """
     _check_name(name)
     if not isinstance(data, bytes):
         raise TypeError("les données doivent être de type bytes")
-    if max_versions < 1:
-        raise ValueError("max_versions doit être au moins 1")
 
     admins = roles.current_admins(shared_dir)
     versions = _versions(shared_dir, name)
@@ -307,7 +305,6 @@ def add_file(shared_dir, author_id, author_sig_key, name, data,
         editeurs=editeurs_demandes,
     )
     _write_entry(shared_dir, name, n, entry)
-    _prune(shared_dir, name, max_versions)
     return n
 
 
@@ -325,7 +322,7 @@ def read_file(shared_dir, member_id, member_enc_key, name, version=None):
 
 
 def versions_accessibles(shared_dir, name, member_id):
-    """Numéros des versions que ce membre peut lire (pour l'affichage de l'historique)."""
+    """Numéros des versions que ce membre peut lire."""
     _check_name(name)
     result = []
     for n in _versions(shared_dir, name):

@@ -66,13 +66,14 @@ def test_nom_invalide_refuse(env, nom):
         vault.add_file(env.shared, "alice", a_sig, nom, b"x", [])
 
 
-def test_elagage_garde_les_dernieres_versions(env):
+def test_toutes_les_versions_restent_lisibles(env):
+    """Régression : sans élagage, la 6e version doit rester lisible (la chaîne remonte à la 1re)."""
     alice_enc, a_sig = k(env, "alice")
-    for i in range(3):
-        vault.add_file(env.shared, "alice", a_sig, "f.txt", f"v{i}".encode(), [], max_versions=2)
-    assert vault._versions(env.shared, "f.txt") == [2, 3]
-    with pytest.raises(FileNotFoundError):
-        vault.read_file(env.shared, "alice", alice_enc, "f.txt", version=1)
+    for i in range(6):
+        vault.add_file(env.shared, "alice", a_sig, "f.txt", f"v{i}".encode(), [])
+    assert vault._versions(env.shared, "f.txt") == [1, 2, 3, 4, 5, 6]
+    assert vault.read_file(env.shared, "alice", alice_enc, "f.txt") == b"v5"
+    assert vault.read_file(env.shared, "alice", alice_enc, "f.txt", version=1) == b"v0"
 
 
 # ---------- lecture et accès ----------

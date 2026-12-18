@@ -7,7 +7,7 @@ import getpass
 import sys
 from pathlib import Path
 
-from . import roles, vault
+from . import keystore, ouverture, roles, vault
 from .session import Session, initialiser
 
 DOSSIER_PARTAGE = Path("shared")
@@ -21,6 +21,10 @@ ERREURS = (
     vault.IntegrityError,
     roles.RolesIntegrityError,
 )
+
+
+class Annulation(Exception):
+    """L'utilisateur a choisi d'annuler l'action en cours."""
 
 
 def _liste(texte):
@@ -55,11 +59,37 @@ class Menu:
             self.sortie(f"  Tapez un numéro parmi : {', '.join(valides)}")
 
     def _demander(self, question, vide_ok=False):
-        while True:
-            reponse = self.entree(f"{question} : ").strip()
-            if reponse or vide_ok:
-                return reponse
-            self.sortie("  Cette réponse est obligatoire.")
+        """Pose une question. 'annuler' ou une réponse vide (si obligatoire) lève Annulation."""
+        reponse = self.entree(f"{question} (tapez 'annuler' pour revenir) : ").strip()
+        if reponse.lower() == "annuler":
+            raise Annulation()
+        if not reponse and not vide_ok:
+            raise Annulation()
+        return reponse
+
+    def _noms_accessibles(self):
+        return [nom for nom, _ in self.s.lister()]
+
+    def _demander_fichier(self, question="Nom du fichier"):
+        """Demande le nom d'un fichier déjà présent dans le coffre."""
+        nom = self._demander(question)
+        if not vault.FILE_NAME_RE.fullmatch(nom) or not (self.s.partage / "files" / nom).is_dir():
+            raise FileNotFoundError(f"aucun fichier nommé « {nom} » dans le coffre")
+        return nom
+
+    def _demander_fichier_accessible(self, question="Nom du fichier"):
+        """Comme _demander_fichier, puis vérifie que le membre connecté a accès au fichier."""
+        nom = self._demander_fichier(question)
+        if nom not in self._noms_accessibles():
+            raise PermissionError(f"vous n'avez pas accès à « {nom} »")
+        return nom
+
+    def _demander_membre(self, question):
+        """Demande l'identifiant d'un membre existant dans le coffre."""
+        membre = self._demander(question)
+        if membre not in keystore.list_members(self.s.partage):
+            raise ValueError(f"le membre « {membre} » n'existe pas dans le coffre")
+        return membre
 
     def _nouveau_mot_de_passe(self):
         mdp = self.saisir_mdp("Mot de passe : ")
@@ -72,18 +102,29 @@ class Menu:
     def _mot_de_passe(self):
         return self.saisir_mdp("Mot de passe : ")
 
+    def _est_admin(self):
+        try:
+            return self.s.membre in self.s.administrateurs()
+        except ERREURS:
+            return False
+
     # ---------- boucle principale ----------
 
     def lancer(self):
         self.sortie("Coffre-fort de fichiers partagés")
         if not self._coffre_initialise():
-            self._premier_demarrage()
+            if not self._premier_demarrage():
+                self.sortie("Installation annulée. Le coffre n'a pas été créé.")
+                return 0
         while True:
             try:
                 if self.s.membre is None:
                     quitter = self._menu_visiteur()
                 else:
                     quitter = self._menu_membre()
+            except Annulation:
+                self.sortie("↩ Action annulée, retour au menu.")
+                continue
             except ERREURS as exc:
                 self.sortie(f"✗ {exc}")
                 continue
@@ -99,7 +140,10 @@ class Menu:
         return (self.s.partage / roles.ROLES_DIR).is_dir()
 
     def _premier_demarrage(self):
-        """Premier lancement : on crée l'administrateur, puis il est connecté directement."""
+        """Premier lancement : on crée l'administrateur, puis il est connecté directement.
+
+        Renvoie False si l'utilisateur annule (le coffre n'est alors pas créé).
+        """
         self.sortie("\n=== Première installation ===")
         self.sortie("Veuillez initialiser l'administrateur du coffre.")
         while True:
@@ -109,7 +153,9 @@ class Menu:
                 initialiser(self.s.partage, self.s.cles, admin, mdp.encode("utf-8"))
                 self.s.connecter(admin, mdp.encode("utf-8"))
                 self.sortie(f"✓ Coffre initialisé. Connecté en tant que {admin}")
-                return
+                return True
+            except Annulation:
+                return False
             except ERREURS as exc:
                 self.sortie(f"✗ {exc}")
 
@@ -135,10 +181,10 @@ class Menu:
     def _menu_membre(self):
         choix = self._choisir(f"Connecté : {self.s.membre}", [
             ("1", "Voir les fichiers accessibles"),
-            ("2", "Ajouter ou modifier un fichier"),
-            ("3", "Télécharger un fichier"),
-            ("4", "Voir les droits d'un fichier"),
-            ("5", "Voir l'historique d'un fichier"),
+            ("2", "Ajouter un nouveau fichier"),
+            ("3", "Ouvrir un fichier (lire, ou modifier si vous avez le droit)"),
+            ("4", "Télécharger une copie"),
+            ("5", "Voir les droits d'un fichier"),
             ("6", "Partager un fichier"),
             ("7", "Révoquer l'accès d'un membre (admin)"),
             ("8", "Administration (admin)"),
@@ -152,16 +198,19 @@ class Menu:
         elif choix == "2":
             self._ajouter()
         elif choix == "3":
-            self._telecharger()
+            self._ouvrir()
         elif choix == "4":
-            self._droits()
+            self._telecharger()
         elif choix == "5":
-            self._historique()
+            self._droits()
         elif choix == "6":
             self._partager()
         elif choix == "7":
             self._revoquer()
         elif choix == "8":
+            # Refuse tout de suite si le membre n'est pas administrateur,
+            # sans afficher le menu Administration.
+            self.s.exiger_admin()
             self._menu_admin()
         elif choix == "9":
             self.s.deconnecter()
@@ -169,74 +218,113 @@ class Menu:
         return False
 
     def _lister(self):
-        fichiers = self.s.lister()
+        fichiers = self._noms_accessibles()
         if not fichiers:
             self.sortie("(aucun fichier accessible)")
-        for nom, n in fichiers:
-            self.sortie(f"  {nom}  (version {n})")
+        for nom in fichiers:
+            self.sortie(f"  {nom}")
 
     def _ajouter(self):
-        nom = self._demander("Nom du fichier dans le coffre")
+        """Crée un fichier qui n'existe pas encore. Pour modifier un fichier, on utilise Ouvrir."""
+        nom = self._demander("Nom du nouveau fichier dans le coffre")
+        if not vault.FILE_NAME_RE.fullmatch(nom):
+            raise ValueError("nom invalide : lettres, chiffres, tirets, underscores et points seulement")
+        if (self.s.partage / "files" / nom).is_dir():
+            raise ValueError(f"un fichier nommé « {nom} » existe déjà : utilisez Ouvrir pour le modifier")
         chemin = self._demander("Chemin du fichier sur votre PC")
         lecteurs = _liste(self._demander(
             "Lecteurs, séparés par des virgules (vide = aucun)", vide_ok=True))
-        editeurs_saisis = self._demander(
-            "Éditeurs, séparés par des virgules (vide = inchangé)", vide_ok=True)
-        editeurs = _liste(editeurs_saisis) if editeurs_saisis else None
+        editeurs = _liste(self._demander(
+            "Éditeurs, séparés par des virgules (vide = aucun)", vide_ok=True))
         data = Path(chemin.strip('"')).read_bytes()
-        n = self.s.ajouter(nom, data, vers=lecteurs, editeurs=editeurs)
-        self.sortie(f"✓ {nom} : version {n} enregistrée")
+        self.s.ajouter(nom, data, vers=lecteurs, editeurs=editeurs or None)
+        self.sortie(f"✓ {nom} est enregistré dans le coffre")
+
+    def _ouvrir(self):
+        """Ouvre le fichier déchiffré dans son logiciel. Si le membre peut écrire, il peut enregistrer."""
+        nom = self._demander_fichier_accessible()
+        donnees = self.s.telecharger(nom)
+        droits = self.s.droits(nom)
+        membre = self.s.membre
+        modifiable = membre == droits["proprietaire"] or membre in droits["editeurs"] or self._est_admin()
+
+        dossier, chemin = ouverture.creer_copie(nom, donnees)
+        ouverture.ouvrir_avec_appli(chemin)
+        try:
+            if modifiable:
+                self.sortie(f"Le fichier « {nom} » est ouvert. Modifiez-le et enregistrez-le, puis revenez ici.")
+                choix = self._choisir(f"Fichier ouvert : {nom}", [
+                    ("1", "Enregistrer dans le coffre"),
+                    ("2", "Fermer sans enregistrer"),
+                ])
+                if choix == "1":
+                    self.s.ajouter(nom, chemin.read_bytes(), vers=droits["lecteurs"])
+                    self.sortie(f"✓ {nom} est enregistré dans le coffre")
+            else:
+                self._choisir(f"Lecture seule : {nom}", [
+                    ("1", "Fermer la copie"),
+                ])
+        finally:
+            ouverture.effacer_copie(dossier, chemin)
 
     def _telecharger(self):
-        nom = self._demander("Nom du fichier")
-        sortie = self._demander("Enregistrer sous (chemin)")
-        version_saisie = self._demander("Numéro de version (vide = la dernière)", vide_ok=True)
-        version = int(version_saisie) if version_saisie else None
-        data = self.s.telecharger(nom, version=version)
-        Path(sortie.strip('"')).write_bytes(data)
-        self.sortie(f"✓ {nom} enregistré dans {sortie}")
+        nom = self._demander_fichier_accessible()
+        sortie = self._demander("Enregistrer la copie sous (chemin complet)")
+        Path(sortie.strip('"')).write_bytes(self.s.telecharger(nom))
+        self.sortie(f"✓ copie de {nom} enregistrée dans {sortie}")
 
     def _droits(self):
-        nom = self._demander("Nom du fichier")
+        # Seuls les membres qui ont accès au fichier voient ses droits.
+        nom = self._demander_fichier_accessible()
         d = self.s.droits(nom)
         self.sortie(f"  propriétaire : {d['proprietaire']}")
         self.sortie(f"  lecteurs     : {', '.join(d['lecteurs'])}")
         self.sortie(f"  éditeurs     : {', '.join(d['editeurs'])}")
 
-    def _historique(self):
-        nom = self._demander("Nom du fichier")
-        versions = self.s.historique(nom)
-        if not versions:
-            self.sortie("(aucune version lisible)")
-        for n in versions:
-            self.sortie(f"  version {n}")
-
     def _partager(self):
-        nom = self._demander("Nom du fichier")
-        avec = self._demander("Membre à qui donner l'accès")
+        nom = self._demander_fichier()
+        avec = self._demander_membre("Membre à qui donner l'accès")
         edition = _oui(self._demander("Donner aussi le droit de modifier ? (o/n)", vide_ok=True))
         self.s.partager(nom, avec, edition=edition)
-        droit = "la lecture et l'édition" if edition else "la lecture"
+        droit = "la lecture et la modification" if edition else "la lecture"
         self.sortie(f"✓ {avec} a maintenant {droit} sur {nom}")
 
     def _revoquer(self):
-        nom = self._demander("Nom du fichier")
-        cible = self._demander("Membre à retirer")
-        n = self.s.revoquer(nom, cible)
-        self.sortie(f"✓ {cible} n'a plus accès à {nom} (version {n})")
+        # Seul un administrateur révoque : on vérifie avant d'afficher quoi que ce soit.
+        self.s.exiger_admin()
+        nom = self._demander_fichier_accessible()
+        lecteurs = self.s.droits(nom)["lecteurs"]
+        self.sortie(f"  Lecteurs actuels : {', '.join(lecteurs)}")
+        cible = self._demander_membre("Membre à retirer")
+        if cible not in lecteurs:
+            raise ValueError(f"« {cible} » n'a pas accès à « {nom} » : rien à révoquer")
+        self.s.revoquer(nom, cible)
+        self.sortie(f"✓ {cible} n'a plus accès à {nom}")
 
     # ---------- administration ----------
 
     def _menu_admin(self):
-        choix = self._choisir("Administration", [
-            ("1", "Créer un membre"),
-            ("2", "Voir les administrateurs"),
-            ("3", "Nommer un administrateur"),
-            ("4", "Retirer un administrateur"),
-            ("5", "Vérifier le journal"),
-            ("6", "Donner accès au journal à un membre"),
-            ("0", "Retour"),
-        ])
+        """Reste ouvert jusqu'à '0' : on enchaîne les actions sans repasser par le menu principal."""
+        while True:
+            choix = self._choisir("Administration", [
+                ("1", "Créer un membre"),
+                ("2", "Voir les administrateurs"),
+                ("3", "Nommer un administrateur"),
+                ("4", "Retirer un administrateur"),
+                ("5", "Vérifier le journal"),
+                ("6", "Donner accès au journal à un membre"),
+                ("0", "Retour au menu principal"),
+            ])
+            if choix == "0":
+                return
+            try:
+                self._action_admin(choix)
+            except Annulation:
+                self.sortie("↩ Action annulée.")
+            except ERREURS as exc:
+                self.sortie(f"✗ {exc}")
+
+    def _action_admin(self, choix):
         if choix == "1":
             identifiant = self._demander("Identifiant du nouveau membre")
             self.s.ajouter_membre(identifiant, self._nouveau_mot_de_passe().encode("utf-8"))
@@ -245,18 +333,18 @@ class Menu:
             for admin in self.s.administrateurs():
                 self.sortie(f"  {admin}")
         elif choix == "3":
-            identifiant = self._demander("Identifiant à nommer administrateur")
+            identifiant = self._demander_membre("Membre à nommer administrateur")
             self.s.ajouter_admin(identifiant)
             self.sortie(f"✓ {identifiant} est administrateur")
         elif choix == "4":
-            identifiant = self._demander("Identifiant à retirer du statut d'administrateur")
+            identifiant = self._demander_membre("Membre à retirer du statut d'administrateur")
             self.s.retirer_admin(identifiant)
             self.sortie(f"✓ {identifiant} n'est plus administrateur")
         elif choix == "5":
             n = self.s.verifier_journal()
             self.sortie(f"✓ journal intact : {n} entrée(s)")
         elif choix == "6":
-            identifiant = self._demander("Membre qui recevra la clé du journal")
+            identifiant = self._demander_membre("Membre qui recevra la clé du journal")
             self.s.accorder_journal(identifiant)
             self.sortie(f"✓ clé du journal accordée à {identifiant}")
 
