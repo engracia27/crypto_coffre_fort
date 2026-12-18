@@ -1,6 +1,6 @@
 # Coffre-fort de fichiers partagé
 
-Projet de cryptographie (Master 2 ECE Paris), réalisé en binôme.
+Projet de cryptographie (MSc 2), réalisé en binôme.
 
 Un coffre-fort en Python pour partager des fichiers chiffrés entre membres. Chaque fichier est chiffré avec AES-256-GCM, chaque version est signée, et les droits (lecture, édition, administration) sont vérifiés à chaque accès. Le projet ne dépend que de la bibliothèque `cryptography`.
 
